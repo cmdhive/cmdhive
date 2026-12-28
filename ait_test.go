@@ -35,7 +35,11 @@ func fakeClaude() {
 	if len(os.Args) > 2 && os.Args[1] == "auth" && os.Args[2] == "login" {
 		fmt.Println("Opening browser to sign in…")
 		fmt.Println("[2mIf the browser didn't open, visit: https://example.com/oauth?x=1[0m")
-		os.WriteFile(filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), ".credentials.json"), []byte("{}"), 0o644)
+		dir := os.Getenv("CLAUDE_CONFIG_DIR")
+		if dir == "" { // the main login: the test says where its home is
+			dir = os.Getenv("AIT_FAKE_HOME")
+		}
+		os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte("{}"), 0o644)
 		fmt.Println("Login successful.")
 		return
 	}
@@ -110,14 +114,59 @@ func fakeClaudeStream() {
 	w(`{"type":"system","subtype":"init","session_id":"s-1","model":"fake","slash_commands":["compact","review"]}`)
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	asked := map[string]int{} // MCP sign-ins: how often a server was tried since its page was given
 	for sc.Scan() {
 		var m struct {
 			Type    string `json:"type"`
+			ID      string `json:"request_id"`
+			Request struct{ Subtype, ServerName string }
 			Message struct {
 				Content []struct{ Text string } `json:"content"`
 			} `json:"message"`
 		}
 		json.Unmarshal(sc.Bytes(), &m)
+		if m.Type == "control_request" {
+			// MCP sign-in as Claude Code 2.1.357 answers it. "Stale" is signed
+			// in already, "Never" stays signed out, "Broken" has no page; any
+			// other server connects on the second look after its page was given.
+			name := m.Request.ServerName
+			ok := func(resp string) {
+				w(fmt.Sprintf(`{"type":"control_response","response":{"subtype":"success","request_id":%q%s}}`, m.ID, resp))
+			}
+			fail := func(why string) {
+				w(fmt.Sprintf(`{"type":"control_response","response":{"subtype":"error","request_id":%q,"error":%q}}`, m.ID, why))
+			}
+			connected := func() bool {
+				if n, given := asked[name]; given && !strings.HasSuffix(name, "Never") {
+					asked[name] = n + 1
+					return n >= 1
+				}
+				return strings.HasSuffix(name, "Stale")
+			}
+			switch m.Request.Subtype {
+			case "mcp_reconnect":
+				if connected() {
+					ok("")
+				} else {
+					fail("Server status: needs-auth")
+				}
+			case "mcp_authenticate":
+				if strings.HasSuffix(name, "Broken") {
+					fail("Server not found: " + name)
+					continue
+				}
+				asked[name] = 0
+				ok(`,"response":{"authUrl":"https://example.com/start-auth?s=` + strings.ReplaceAll(name, " ", "-") + `","requiresUserAction":true}`)
+			case "mcp_status":
+				name = "web-docs"
+				status := "needs-auth"
+				if connected() {
+					status = "connected"
+				}
+				ok(`,"response":{"mcpServers":[{"name":"web-docs","status":"` + status + `"}]}`)
+			}
+			continue
+		}
 		if m.Type != "user" || len(m.Message.Content) == 0 {
 			continue
 		}
@@ -346,6 +395,59 @@ func TestNativeChatRoundTrip(t *testing.T) {
 	app.ChatAnswer(1, ask["req"].(string), "always")
 	if e := waitEv(func(e Ev) bool { return e["k"] == "delta" }); e["text"] != "echo: permission allow" {
 		t.Fatalf("after answer: %v", e)
+	}
+}
+
+// A large conversation moves to the next account on its own, unless the user
+// chose to be asked first.
+func TestLargeChatSwitchesAccount(t *testing.T) {
+	for _, ask := range []bool{false, true} {
+		root, home, cwd := tempRoot(t), t.TempDir(), t.TempDir()
+		second := filepath.Join(root, "profiles", "acct-02")
+		for _, d := range []string{filepath.Join(home, ".claude"), second} {
+			os.MkdirAll(d, 0o755)
+			os.WriteFile(filepath.Join(d, ".credentials.json"), []byte("{}"), 0o644)
+		}
+		b, _ := json.Marshal(Config{Accounts: []Account{{ID: "main", Label: "Main"}, {ID: "acct-02", Label: "Account 2", Provider: "claude", Dir: second}},
+			StartingDir: cwd, AskBigSwitch: ask})
+		os.WriteFile(filepath.Join(root, "config.json"), b, 0o644)
+		t.Setenv("AIT_FAKE_CLI", "1")
+		store, _ := newStoreAt(root, home)
+		registry["claude"] = fakeChat{registry["claude"].(*claude)}
+		app := NewApp(store)
+		got := make(chan string, 16)
+		app.emit = func(name string, d ...any) {
+			switch name {
+			case "tab:switchask":
+				got <- "asked for " + d[2].(string)
+			case "tab:account":
+				if d[1] == "Account 2" {
+					got <- "moved"
+				}
+			}
+		}
+		if _, err := app.Open(OpenRequest{ID: 1, Profile: "claude", Cols: 80, Rows: 24}); err != nil {
+			t.Fatal(err)
+		}
+		tab := app.tab(1)
+		tab.ctxTokens.Store(bigContextTokens * 4)
+		app.handoff(tab, tab.gen.Load(), &limitHit{Text: "You've hit your session limit · resets 11pm", Until: time.Now().Add(time.Hour)})
+		want := "moved"
+		if ask {
+			want = "asked for Account 2"
+		}
+		select {
+		case g := <-got:
+			if g != want {
+				t.Errorf("ask=%v: %s, want %s", ask, g, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("ask=%v: nothing happened", ask)
+		}
+		if on := tab.acctID(); (on == "main") != ask {
+			t.Errorf("ask=%v: the chat is on %s", ask, on)
+		}
+		app.Close(1)
 	}
 }
 
@@ -803,6 +905,45 @@ func TestClaudeCatalogScan(t *testing.T) {
 	got := scanFile(c, exe, dir)
 	if len(got) != 2 || got[0].Name != "Opus 5.5" || got[1].Name != "Opus 5" || got[0].Family != "Opus" || !got[0].Long {
 		t.Fatalf("catalog: %+v", got)
+	}
+}
+
+// Newer CLIs only carry bare model ids: those are read instead, without the
+// dated ids and without models older than version 4.
+func TestClaudeCatalogBareIDs(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "claude.exe")
+	os.WriteFile(exe, []byte(`"claude-opus-5" "claude-opus-5-6" "claude-opus-4-20250514" "claude-opus-4-5-20251101-v1" "claude-haiku-3-5" "claude-sonnet-5-6tier"`), 0o644)
+	var ids []string
+	for _, m := range scanFile(&claude{userHome: dir}, exe, dir) {
+		ids = append(ids, m.ID)
+	}
+	if got := strings.Join(ids, " "); got != "claude-opus-5-6 claude-sonnet-5-6 claude-opus-5 claude-opus-4-5" {
+		t.Fatalf("bare catalog: %s", got)
+	}
+}
+
+// The window opens before the model scan is done: ProfilesReady must wait for
+// it instead of handing out the "(latest)" stand-ins.
+func TestProfilesReadyWaitsForCatalog(t *testing.T) {
+	oldReady, oldModels := catalog.ready, catalog.models
+	defer func() { catalog.ready, catalog.models = oldReady, oldModels }()
+	catalog.ready, catalog.models = make(chan struct{}), nil
+	got := make(chan []Profile, 1)
+	go func() { got <- (&App{}).ProfilesReady() }()
+	select {
+	case <-got:
+		t.Fatal("did not wait for the scan")
+	case <-time.After(100 * time.Millisecond):
+	}
+	catalog.mu.Lock()
+	catalog.models = []Model{{ID: "claude-opus-5-6", Name: "Opus 5.6", Family: "Opus"}}
+	catalog.mu.Unlock()
+	close(catalog.ready)
+	for _, p := range <-got {
+		if p.ID == "claude" && (len(p.Models) != 2 || p.Models[1].Name != "Opus 5.6") {
+			t.Fatalf("models: %+v", p.Models)
+		}
 	}
 }
 

@@ -1083,20 +1083,93 @@ func TestFixMcp(t *testing.T) {
 	if e := next(); e[0] != "mcpfix:done" || e[2] != true || e[3] != "The package was missing; I reinstalled it." {
 		t.Fatalf("third %v", e)
 	}
-	// A claude.ai connector is connected on claude.ai: no AI, just the page.
-	if err := a.FixMcp(1, "claude.ai Gmail", "needs-auth", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if e := next(); e[0] != "mcpfix:open" || e[2] != connectorsURL {
-		t.Fatalf("connector %v", e)
-	}
-	if e := next(); e[0] != "mcpfix:done" || e[2] != false {
-		t.Fatalf("connector done %v", e)
-	}
 	select {
 	case e := <-got:
 		t.Fatalf("unexpected %v", e)
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Signing in to an MCP server uses no AI: the running Claude gives the
+// server's own sign-in page, and the list notices when it is connected.
+func TestSignInMcp(t *testing.T) {
+	root, home, cwd := t.TempDir(), t.TempDir(), t.TempDir()
+	os.MkdirAll(filepath.Join(home, ".claude"), 0o755)
+	os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte("{}"), 0o644)
+	b, _ := json.Marshal(Config{Accounts: []Account{{ID: "main", Label: "Claude 1"}}, StartingDir: cwd})
+	os.WriteFile(filepath.Join(root, "config.json"), b, 0o644)
+	t.Setenv("AIT_FAKE_CLI", "1")
+	old := mcpSignInPoll
+	mcpSignInPoll = 30 * time.Millisecond
+	defer func() { mcpSignInPoll = old }()
+	s, _ := newStoreAt(root, home)
+	registry["claude"] = fakeChat{registry["claude"].(*claude)}
+	a := NewApp(s)
+	got := make(chan []any, 64)
+	a.emit = func(event string, data ...any) {
+		if strings.HasPrefix(event, "mcpfix:") {
+			got <- append([]any{event}, data[1:]...)
+		}
+	}
+	if _, err := a.Open(OpenRequest{ID: 1, Profile: "claude", Account: "main", Cols: 80, Rows: 24}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { a.Close(1); a.finalTabsSave() }()
+	// run signs in to a server; it returns the pages opened and the outcome.
+	run := func(name string, cancel bool) (urls []string, ok bool, summary string) {
+		t.Helper()
+		var err error
+		for i := 0; i < 100; i++ { // the last one may still be finishing
+			if err = a.FixMcp(1, name, "needs-auth", "", ""); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		for signin := false; ; {
+			select {
+			case e := <-got:
+				switch e[0] {
+				case "mcpfix:signin":
+					signin = true
+				case "mcpfix:open":
+					urls = append(urls, e[2].(string))
+					if cancel {
+						if a.FixMcp(1, "other", "needs-auth", "", "") == nil {
+							t.Fatal("two sign-ins at once")
+						}
+						a.CancelMcpSignIn(1)
+					}
+				case "mcpfix:done":
+					if !signin {
+						t.Fatal(name, "ran as a repair")
+					}
+					return urls, e[2].(bool), e[3].(string)
+				}
+			case <-time.After(8 * time.Second):
+				t.Fatal(name, "went quiet")
+			}
+		}
+	}
+	if urls, ok, sum := run("claude.ai Stale", false); len(urls) != 0 || !ok || !strings.Contains(sum, "already signed in") {
+		t.Fatalf("stale: %v %v %q", urls, ok, sum)
+	}
+	if urls, ok, sum := run("claude.ai Gmail", false); len(urls) != 1 || urls[0] != "https://example.com/start-auth?s=claude.ai-Gmail" || !ok {
+		t.Fatalf("connector: %v %v %q", urls, ok, sum)
+	}
+	if urls, ok, sum := run("web-docs", false); len(urls) != 1 || !strings.HasSuffix(urls[0], "s=web-docs") || !ok {
+		t.Fatalf("web server: %v %v %q", urls, ok, sum)
+	}
+	if urls, ok, sum := run("claude.ai Never", true); len(urls) != 1 || ok || sum != "Sign-in cancelled." {
+		t.Fatalf("cancelled: %v %v %q", urls, ok, sum)
+	}
+	if urls, ok, _ := run("claude.ai Broken", true); len(urls) != 1 || urls[0] != connectorsURL || ok {
+		t.Fatalf("no page: %v %v", urls, ok)
+	}
+	if urls, ok, sum := run("Broken", false); len(urls) != 0 || ok || !strings.Contains(sum, "Server not found") {
+		t.Fatalf("no page, no connector: %v %v %q", urls, ok, sum)
 	}
 }
 

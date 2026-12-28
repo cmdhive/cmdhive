@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -15,6 +16,17 @@ import (
 // chat; the others are restarted on the same conversation.
 type mcpToggler interface {
 	McpToggle(st *ChatState, name string, on bool) []byte
+}
+
+// mcpSigner is implemented by AIs that can sign in to an MCP server from a
+// running chat. Both wait for the AI's answer; don't call them holding t.mu.
+type mcpSigner interface {
+	// McpReconnect connects a server again: nil = it is connected now.
+	McpReconnect(ctx context.Context, st *ChatState, name string) error
+	// McpSignIn returns the page where the user signs in to the server.
+	McpSignIn(ctx context.Context, st *ChatState, name string) (string, error)
+	// McpConnected tells whether a server is connected, without touching it.
+	McpConnected(ctx context.Context, st *ChatState, name string) bool
 }
 
 // mcpKnower keeps only the servers an account actually has: Codex treats

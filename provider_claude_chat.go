@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -279,6 +281,90 @@ func (c *claude) McpToggle(st *ChatState, name string, on bool) []byte {
 	return append(b, claudeControl("ait-mcp-"+newUUID(), map[string]any{"subtype": "mcp_status"})...)
 }
 
+// claudeAsk sends a control request and waits for its answer (handed over by
+// ChatDecode).
+func claudeAsk(ctx context.Context, st *ChatState, req map[string]any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	id := "ait-ask-" + newUUID()
+	got := make(chan []byte, 1)
+	st.Put(id, got)
+	defer st.Take(id)
+	st.Send(claudeControl(id, req))
+	select {
+	case line := <-got:
+		var r struct {
+			Response struct {
+				Subtype  string          `json:"subtype"`
+				Error    string          `json:"error"`
+				Response json.RawMessage `json:"response"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal(line, &r); err != nil {
+			return nil, err
+		}
+		if r.Response.Subtype != "success" {
+			return nil, errors.New(r.Response.Error)
+		}
+		return r.Response.Response, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// claudeAsked hands an answer to the claudeAsk waiting for it.
+func claudeAsked(line []byte, st *ChatState) bool {
+	var r struct {
+		Response struct {
+			ID string `json:"request_id"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(line, &r) != nil || !strings.HasPrefix(r.Response.ID, "ait-ask-") {
+		return false
+	}
+	if ch, ok := st.Take(r.Response.ID).(chan []byte); ok {
+		ch <- slices.Clone(line) // the reader reuses its buffer
+	}
+	return true
+}
+
+func (c *claude) McpReconnect(ctx context.Context, st *ChatState, name string) error {
+	_, err := claudeAsk(ctx, st, map[string]any{"subtype": "mcp_reconnect", "serverName": name})
+	return err
+}
+
+func (c *claude) McpSignIn(ctx context.Context, st *ChatState, name string) (string, error) {
+	b, err := claudeAsk(ctx, st, map[string]any{"subtype": "mcp_authenticate", "serverName": name})
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		URL string `json:"authUrl"`
+	}
+	json.Unmarshal(b, &r)
+	return r.URL, nil
+}
+
+func (c *claude) McpConnected(ctx context.Context, st *ChatState, name string) bool {
+	b, err := claudeAsk(ctx, st, map[string]any{"subtype": "mcp_status"})
+	if err != nil {
+		return false
+	}
+	var r struct {
+		Servers []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"mcpServers"`
+	}
+	json.Unmarshal(b, &r)
+	for _, s := range r.Servers {
+		if s.Name == name {
+			return s.Status == "connected"
+		}
+	}
+	return false
+}
+
 type claudeLine struct {
 	Type      string          `json:"type"`
 	Subtype   string          `json:"subtype"`
@@ -367,6 +453,9 @@ func (c *claude) ChatDecode(line []byte, st *ChatState) []Ev {
 		}
 		return toolResults(l.Message.Content)
 	case "control_response":
+		if claudeAsked(line, st) {
+			return nil
+		}
 		if strings.Contains(string(line), `"ait-init"`) {
 			claudeMcpOff(st, nil)
 		}
@@ -403,7 +492,7 @@ func (c *claude) ChatDecode(line []byte, st *ChatState) []Ev {
 		if name == "" {
 			name = r.Tool
 		}
-		return []Ev{{"k": "ask", "req": l.RequestID, "tool": name, "desc": r.Desc, "input": input, "always": len(r.Sugg) > 2}}
+		return []Ev{{"k": "ask", "req": l.RequestID, "tool": name, "name": r.Tool, "desc": r.Desc, "input": input, "always": len(r.Sugg) > 2}}
 	case "rate_limit_event":
 		var r struct {
 			Status  string `json:"status"`

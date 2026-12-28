@@ -1343,10 +1343,14 @@ const MCP_FIXABLE = ["failed", "needs-auth"];
 // progress, any sign-in page it opened (with the link, should the browser
 // not open), and the outcome.
 function mcpFixView(f) {
-  const title = f.done ? (f.fixed ? `${f.name} is fixed` : `${f.name} is not fixed yet`) : `Fixing ${f.name}`;
+  const title = f.signin
+    ? (f.done ? (f.fixed ? `${f.name} is connected` : `${f.name} is not signed in`) : `Signing in to ${f.name}`)
+    : f.done ? (f.fixed ? `${f.name} is fixed` : `${f.name} is not fixed yet`) : `Fixing ${f.name}`;
   return `<div class="mcp-fix ${f.done ? (f.fixed ? "ok" : "bad") : ""}"><b>${esc(title)}</b>
     ${f.done ? "" : `<progress></progress><div class="mcp-fix-step">${esc(f.step || "")}</div>`}
     ${f.url ? `<div class="mcp-fix-open">Opened the sign-in page in your browser. Didn't open? <a href="${esc(f.url)}">${esc(f.url)}</a></div>` : ""}
+    ${f.hint && !f.done ? `<div class="mcp-fix-hint">${esc(f.hint)}</div>` : ""}
+    ${f.signin && !f.done ? '<button class="btn quiet mcp-fix-cancel">Cancel</button>' : ""}
     ${f.done ? `<div class="mcp-fix-sum">${esc(f.summary || "")}</div><button class="btn quiet mcp-fix-back">Back to the list</button>` : ""}</div>`;
 }
 
@@ -1362,14 +1366,15 @@ function mcpFixUpdate(tab, name, change) {
 
 function mcpFixStep(tab, name, step) { mcpFixUpdate(tab, name, { step }); }
 
-function mcpFixOpen(tab, name, url) {
+function mcpFixOpen(tab, name, url, hint) {
   RT().BrowserOpenURL(url);
-  mcpFixUpdate(tab, name, { url });
+  mcpFixUpdate(tab, name, { url, hint: hint || "" });
 }
 
 function mcpFixDone(tab, name, fixed, summary) {
+  const signin = tab.chat?.mcpFix?.name === name && tab.chat.mcpFix.signin;
   if (!mcpFixUpdate(tab, name, { done: true, fixed, summary }))
-    toast(fixed ? `MCP ${name} is fixed` : `MCP ${name} is not fixed yet: open the MCP list for why`, 6000);
+    toast(fixed ? `MCP ${name} is ${signin ? "connected" : "fixed"}` : signin ? `MCP ${name} is not signed in` : `MCP ${name} is not fixed yet: open the MCP list for why`, 6000);
 }
 
 async function mcpPop(tab, refresh) {
@@ -1384,7 +1389,7 @@ async function mcpPop(tab, refresh) {
     const isOff = off.has(m.name) || m.status === "disabled";
     const st = isOff ? "Off" : (MCP_STATUS[m.status] || m.status) + (m.tools && !isOff ? ` · ${m.tools} tool${m.tools === 1 ? "" : "s"}` : "") + (m.error ? ": " + m.error : "");
     const dot = isOff ? "off" : m.status === "connected" ? "ok" : m.status === "failed" ? "bad" : "warn";
-    const fix = !isOff && MCP_FIXABLE.includes(m.status) ? `<button class="mp-showall mcp-fixbtn" data-fix="${esc(m.name)}" title="Let the AI find out what is wrong and fix it">Fix</button>` : "";
+    const fix = !isOff && MCP_FIXABLE.includes(m.status) ? `<button class="mp-showall mcp-fixbtn" data-fix="${esc(m.name)}" title="${m.status === "needs-auth" ? "Sign in through your browser" : "Let the AI find out what is wrong and fix it"}">${m.status === "needs-auth" ? "Sign in" : "Fix"}</button>` : "";
     return `<div class="mp-def mcp-row"><span class="mcp-dot ${dot}"></span><span class="mcp-t"><b>${esc(m.name)}</b><span>${esc(st)}</span></span>${fix}
       <button class="switch ${isOff ? "" : "on"}" role="switch" aria-checked="${!isOff}" data-name="${esc(m.name)}" title="${isOff ? "Switch on" : "Switch off"}"><i></i></button></div>`;
   };
@@ -1404,6 +1409,7 @@ async function mcpPop(tab, refresh) {
     mcpPop(tab, true);
     try { await API().FixMcp(tab.id, m.name, m.status || "", m.error || "", m.where || ""); } catch (err) { mcpFixDone(tab, m.name, false, String(err)); }
   }));
+  pop.querySelector(".mcp-fix-cancel")?.addEventListener("click", (e) => { e.stopPropagation(); API().CancelMcpSignIn(tab.id); });
   pop.querySelector(".mcp-fix-back")?.addEventListener("click", (e) => { e.stopPropagation(); c.mcpFix = null; mcpPop(tab); });
   pop.querySelectorAll(".switch[data-name]").forEach((b) => b.addEventListener("click", async () => {
     const on = !b.classList.contains("on");

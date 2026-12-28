@@ -57,6 +57,7 @@ type Config struct {
 	McpOff          map[string][]string `json:"mcpOff,omitempty"`        // MCP servers switched off in Cmdhive, per AI (mcp.go)
 	CrossAI         string              `json:"crossAI"`                 // when every account is out: "switch" (default) | "ask" | "off"
 	AIOrder         []string            `json:"aiOrder"`                 // order to try other AIs in
+	AskBigSwitch    bool                `json:"askBigSwitch,omitempty"`  // ask before a large conversation moves to another account (default: it just moves)
 	BrowserForget   bool                `json:"browserForget,omitempty"` // delete the signed-in browser's data when Cmdhive closes
 	BrowserSites    []string            `json:"browserSites,omitempty"`  // sites the AIs may always open
 	DeviceID        string              `json:"deviceId,omitempty"`      // this installation's own id (devices.go)
@@ -436,6 +437,31 @@ func (s *Store) hasID(c Config, id string) bool {
 	return false
 }
 
+// mainAccount is the entry for an agent's own login, in its normal home.
+func mainAccount(p Provider) Account {
+	id := "main"
+	if p.ID() != "claude" {
+		id = p.ID() + "-main"
+	}
+	return Account{ID: id, Label: p.Name() + " 1", Provider: p.ID()}
+}
+
+// ensureMain is the account a tab gets when p has none yet: its own login,
+// saved while still signed out, so the account button has something to show
+// and to sign in to. One the user removed is not saved again.
+func (s *Store) ensureMain(p Provider) Account {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.Config()
+	a := mainAccount(p)
+	if p.Command() == nil || slicesContains(c.HiddenMains, p.ID()) || s.hasID(c, a.ID) {
+		return a
+	}
+	c.Accounts = append(c.Accounts, a)
+	s.saveConfig(c)
+	return a
+}
+
 // addMainLogins makes sure every agent the user is signed in to normally
 // has an account entry — so installing a new agent needs no setup at all.
 func (s *Store) addMainLogins() {
@@ -452,11 +478,7 @@ func (s *Store) addMainLogins() {
 		if has || slicesContains(c.HiddenMains, id) || !p.SignedIn(p.DefaultHome()) {
 			continue
 		}
-		acctID := "main"
-		if id != "claude" {
-			acctID = id + "-main"
-		}
-		c.Accounts = append(c.Accounts, Account{ID: acctID, Label: p.Name() + " 1", Provider: id})
+		c.Accounts = append(c.Accounts, mainAccount(p))
 		changed = true
 	}
 	if changed {

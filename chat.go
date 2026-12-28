@@ -89,6 +89,15 @@ func (s *ChatState) Put(k string, v any) {
 	s.mu.Unlock()
 }
 
+// Take is Get, and forgets the value.
+func (s *ChatState) Take(k string) any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.Data[k]
+	delete(s.Data, k)
+	return v
+}
+
 type Image struct {
 	Media string // image/png …
 	Data  []byte

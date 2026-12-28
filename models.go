@@ -32,21 +32,28 @@ var claudeFamilies = map[string]string{
 // Families that accept a 1M-token context ("<id>[1m]").
 var longContext = map[string]bool{"fable": true, "opus": true, "sonnet": true}
 
+// Newer CLIs (2.1.35x) no longer ship the {id,family,display_name} objects in
+// plain text; their model ids still appear as bare strings, so those are the
+// fallback: "claude-opus-5-6" -> Opus 5.6 (dated and region ids fold into it).
+var bareRe = regexp.MustCompile(`claude-(fable|opus|sonnet|haiku)-([0-9]{1,2})(?:-([0-9]{1,2}))?`)
+
 var catalogRe = regexp.MustCompile(`\{id:"(claude-[a-z]+-[0-9][0-9-]*)",family:"([a-z]+)",display_name:"([^"]+)"[^{}]{0,200}?knowledge_cutoff:"([^"]+)"`)
 
 type claudeCatalog struct {
 	once   sync.Once
 	mu     sync.Mutex
 	models []Model
+	ready  chan struct{} // closed once the scan is done
 }
 
-var catalog claudeCatalog
+var catalog = claudeCatalog{ready: make(chan struct{})}
 
 // load scans (or reads the cache) in the background; Models uses whatever
 // is ready.
 func (c *claude) loadCatalog(cacheDir string) {
 	catalog.once.Do(func() {
 		go func() {
+			defer close(catalog.ready)
 			ms := c.scanCatalog(cacheDir)
 			catalog.mu.Lock()
 			catalog.models = ms
@@ -105,6 +112,9 @@ func scanFile(c *claude, exe, cacheDir string) []Model {
 		keep := buf[max(0, len(buf)-2048):]
 		buf = append(buf[:0], keep...)
 	}
+	if len(out) == 0 {
+		out = scanBare(exe)
+	}
 	sort.SliceStable(out, func(i, j int) bool { return versionKey(out[i].Name) > versionKey(out[j].Name) })
 	if len(out) > 0 {
 		b, _ := json.Marshal(map[string]any{"key": key, "models": out})
@@ -126,4 +136,46 @@ func versionKey(name string) float64 {
 		minor, _ = strconv.Atoi(parts[1])
 	}
 	return float64(major)*1000 + float64(minor)
+}
+
+func scanBare(exe string) []Model {
+	b, err := os.ReadFile(exe)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []Model
+	names := map[string]bool{}
+	for _, ix := range bareRe.FindAllSubmatchIndex(b, -1) {
+		if ix[1] < len(b) && b[ix[1]] >= '0' && b[ix[1]] <= '9' {
+			continue // part of a dated id like claude-opus-4-20250514
+		}
+		sub := func(k int) string {
+			if ix[2*k] < 0 {
+				return ""
+			}
+			return string(b[ix[2*k]:ix[2*k+1]])
+		}
+		fam, major, minor := sub(1), sub(2), sub(3)
+		if n, _ := strconv.Atoi(major); n < 4 {
+			continue
+		}
+		if len(minor) > 1 && minor[0] == '0' && minor != "0" { // "05" is part of a date, not a version
+			continue
+		}
+		id, name := "claude-"+fam+"-"+major, major
+		if minor != "" {
+			id += "-" + minor
+			if minor != "0" {
+				name += "." + minor
+			}
+		}
+		title := strings.ToUpper(fam[:1]) + fam[1:]
+		if seen[id] || names[title+" "+name] {
+			continue
+		}
+		seen[id], names[title+" "+name] = true, true
+		out = append(out, Model{ID: id, Name: title + " " + name, Family: title, Desc: claudeFamilies[fam], Long: longContext[fam]})
+	}
+	return out
 }

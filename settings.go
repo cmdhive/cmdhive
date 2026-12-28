@@ -24,6 +24,7 @@ type Settings struct {
 	AutoUpdate      bool              `json:"autoUpdate"`      //
 	AutoInstall     bool              `json:"autoInstall"`     //
 	CrossAI         string            `json:"crossAI"`         // switch | ask | off
+	AskBigSwitch    bool              `json:"askBigSwitch"`    // ask before a large conversation moves to another account
 	Notify          bool              `json:"notify"`          // Windows notification when the AI is done in the background
 	ReopenTabs      bool              `json:"reopenTabs"`      // reopen last time's tabs at start
 	BrowserForget   bool              `json:"browserForget"`   // delete the signed-in browser's data when Cmdhive closes
@@ -56,7 +57,7 @@ func (a *App) GetSettings() Settings {
 	c := a.store.Config()
 	return Settings{Style: c.Style, Theme: c.Theme, Custom: c.Custom, FontSize: c.FontSize, ChatView: c.ChatView,
 		Permissions: c.Permissions, AlwaysOnTop: c.AlwaysOnTop, Prewarm: c.prewarm(),
-		UserName: c.UserName, Models: c.Models, Onboarded: c.Onboarded, Access: c.Access, AutoUpdate: c.autoUpdate(), AutoInstall: c.AutoInstall, CrossAI: c.CrossAI, Notify: c.notify(), ReopenTabs: c.reopenTabs(), BrowserForget: c.BrowserForget, BrowserSites: append([]string{}, c.BrowserSites...), ClaudeMdChecked: c.ClaudeMdChecked}
+		UserName: c.UserName, Models: c.Models, Onboarded: c.Onboarded, Access: c.Access, AutoUpdate: c.autoUpdate(), AutoInstall: c.AutoInstall, CrossAI: c.CrossAI, AskBigSwitch: c.AskBigSwitch, Notify: c.notify(), ReopenTabs: c.reopenTabs(), BrowserForget: c.BrowserForget, BrowserSites: append([]string{}, c.BrowserSites...), ClaudeMdChecked: c.ClaudeMdChecked}
 }
 
 // MarkClaudeMdChecked records that the one-shot "your CLAUDE.md has @imports"
@@ -89,6 +90,7 @@ func (a *App) SaveSettings(s Settings) {
 	au := s.AutoUpdate
 	c.AutoUpdate = &au
 	c.AutoInstall = s.AutoInstall
+	c.AskBigSwitch = s.AskBigSwitch
 	if s.CrossAI != "" {
 		c.CrossAI = s.CrossAI
 	}

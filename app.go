@@ -59,6 +59,7 @@ type Tab struct {
 	ctxTokens  atomic.Int64 // latest token context the AI reported (for the switch-cost guard)
 	titling    atomic.Bool  // a title is being generated for this chat (titles.go)
 	fixing     atomic.Bool  // an MCP server is being fixed (mcpfix.go)
+	signCancel func()       // stops waiting for an MCP sign-in (mcpfix.go); guarded by mu
 	browserKey atomic.Value // string: this launch's key in the browser hub (browser.go)
 	backMu     sync.Mutex
 	backlog    []byte
@@ -223,6 +224,16 @@ func (a *App) profiles() []Profile {
 	return append(out, shellProfiles()...)
 }
 
+// ProfilesReady is the same list as Init gives, once Claude's models are read
+// from its program. Init does not wait for that, so the window asks again.
+func (a *App) ProfilesReady() []Profile {
+	select {
+	case <-catalog.ready:
+	case <-time.After(time.Minute):
+	}
+	return a.profiles()
+}
+
 // secondLaunch brings the open window forward when Cmdhive is started again.
 func (a *App) secondLaunch(options.SecondInstanceData) {
 	if a.ctx == nil {
@@ -328,7 +339,7 @@ func (a *App) Open(r OpenRequest) (TabInfo, error) {
 			a.notice(t, fmt.Sprintf("Every %s account is limited. %s frees up at %s.", t.agent.Name(), who.Label, clock(at)))
 		}
 	} else {
-		acct = Account{ID: t.profile + "-main", Label: t.agent.Name(), Provider: t.profile}
+		acct = a.store.ensureMain(t.agent)
 	}
 	if r.Model != "" {
 		if err := a.store.SetAccountModel(acct.ID, r.Model); err != nil {
@@ -816,12 +827,13 @@ func (a *App) handoff(t *Tab, gen int64, hit *limitHit) {
 	a.emit("tab:account", t.id, from.Label) // refresh the pill's state
 
 	// A large conversation re-sends its whole context to a cold cache on any
-	// other account or AI — a big, surprising spend. Past this, Cmdhive asks
-	// before switching instead of doing it silently; small chats still flow on.
+	// other account or AI — a big spend. To another account it still moves on
+	// its own, unless the user wants to be asked (AskBigSwitch); to another AI
+	// Cmdhive always asks first.
 	big := t.ctxTokens.Load() >= bigContextTokens
 
 	if next, ok := a.store.Pick(t.profile, from.ID, time.Now()); ok && next.ID != from.ID {
-		if big {
+		if big && a.store.Config().AskBigSwitch {
 			a.emit("tab:switchask", t.id, next.ID, next.Label, from.Label, t.ctxTokens.Load())
 			return
 		}

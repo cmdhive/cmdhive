@@ -132,6 +132,7 @@ async function openTab(profileId, extra = {}) {
     term.write(`\x1b[31m${err}\x1b[0m\r\n`);
     exited(tab, -1);
   }
+  tab.opened = true;
   updateChrome();
   return tab;
 }
@@ -160,6 +161,7 @@ async function openChatTab(prof, extra) {
     chatLoading(tab, false);
     errorLine(tab.chat, String(err));
   }
+  tab.opened = true;
   updateChrome();
   return tab;
 }
@@ -573,12 +575,18 @@ async function updateChrome() {
   if (!tab || !tab.agent) { btn.hidden = true; return; }
   const list = await API().Accounts(tab.id);
   const cur = list.find((a) => a.current);
-  btn.hidden = !cur;
-  if (!cur) return;
-  btn.querySelector(".name").textContent = cur.label;
-  btn.classList.toggle("limited", cur.status === "limited");
-  btn.classList.toggle("out", cur.status === "signed out");
+  // Without an account the button stays, as the way to sign in; only a tab
+  // that is still opening has nothing to show yet.
+  btn.hidden = !cur && !tab.opened;
+  if (btn.hidden) return;
   const free = list.filter((a) => a.status === "ready").length;
+  const out = !cur || cur.status === "signed out";
+  btn.querySelector(".name").textContent = out && !free ? "Sign in" : cur ? cur.label : "Accounts";
+  btn.classList.toggle("limited", cur?.status === "limited");
+  btn.classList.toggle("out", out);
+  if (out && !free) btn.title = "Sign in to an account to start chatting";
+  if (!cur) { if (free) btn.title = "Accounts"; return; }
+  if (!out || free)
   btn.title = `${cur.label} · ${free} of ${list.length} account${list.length === 1 ? "" : "s"} ready — Cmdhive moves to the next one by itself when this one runs out`;
   if (tab.native) {
     const c = tab.chat;
@@ -655,6 +663,7 @@ async function accountMenu() {
   const tab = tabs.get(active);
   if (!tab) return;
   const list = await API().Accounts(tab.id);
+  if (!list.length) return addAccountMenu(tab);
   const items = [{ header: tab.native ? "Accounts — when one runs out, Cmdhive moves down this list" : `${profile(tab.profile).name} accounts — the next one takes over automatically` }];
   for (const a of list) {
     const chip = a.status === "ready" ? (a.current ? "in use" : "ready") : a.detail || a.status;
@@ -662,8 +671,8 @@ async function accountMenu() {
       cls: a.current ? "current" : "",
       html: `<span class="radio"></span><span class="icon">${icon(a.provider)}</span><span class="label">${esc(a.label)}<span class="sub">${esc(a.email || (a.status === "signed out" ? "not signed in" : "signed in"))}${a.hasQuota ? ` · 5h ${Math.round(a.five * 100)}% · week ${Math.round(a.week * 100)}%` : ""}</span>${a.hasQuota ? `<span class="qbar"><i style="width:${Math.min(100, Math.round(a.five * 100))}%"></i></span>` : ""}</span><span class="chip ${a.status === "ready" ? "ready" : a.status === "limited" ? "limited" : ""}">${esc(chip)}</span><span class="acct-more" data-more title="Account options">${GLYPH.more}</span>`,
       run: () => {
-        if (a.current) return;
         if (a.status === "signed out") { signIn(tab, a, false); return; }
+        if (a.current) return;
         API().Switch(tab.id, a.id).catch((err) => toast(String(err)));
       },
       wire: (b) => b.querySelector("[data-more]")?.addEventListener("click", (e) => { e.stopPropagation(); accountActions(tab, a); }),
@@ -856,7 +865,10 @@ async function signIn(tab, acct, fresh) {
     toast(`Sign in to ${label} in this tab. It joins your accounts once you're in.`);
     return;
   }
-  signing = { tab, id, label, fresh, done: false };
+  // A tab without a working login moves to this account once it is signed in.
+  const cur = (await API().Accounts(tab.id)).find((a) => a.current);
+  const move = provider === tab.profile && (!cur || cur.status === "signed out");
+  signing = { tab, id, label, fresh, move, done: false };
   signState("wait");
   $("#scrim").hidden = false;
   $("#signin").hidden = false;
@@ -867,14 +879,14 @@ function signState(state, detail) {
   const s = signing;
   $("#stitle").textContent = state === "ok" ? `${s.label} is signed in` : state === "fail" ? "Sign-in didn't finish" : `Sign in to ${s.label}`;
   $("#sbody").innerHTML = state === "ok"
-    ? `${detail ? esc(detail) + ". " : ""}Cmdhive moves to it automatically when the account in use runs out.`
+    ? `${detail ? esc(detail) + ". " : ""}${s.move ? "This tab uses it now." : "Cmdhive moves to it automatically when the account in use runs out."}`
     : state === "fail"
       ? esc(detail || "The sign-in was closed before it finished.")
       : `<span class="spin"></span> Your browser opened the sign-in page. Finish there and Cmdhive picks it up right away.`;
   $("#slink").hidden = state !== "wait" || !s.url;
   $("#sno").textContent = state === "fail" ? "Close" : "Cancel";
   $("#sno").hidden = state === "ok";
-  $("#suse").hidden = state !== "ok";
+  $("#suse").hidden = state !== "ok" || s.move;
   $("#syes").hidden = state === "wait";
   $("#syes").textContent = state === "fail" ? "Try again" : "Done";
   s.state = state;
@@ -896,7 +908,10 @@ function signEvent(e) {
   const s = signing;
   if (!s || e.id !== s.id) return;
   if (e.url) { s.url = e.url; if (s.state === "wait") $("#slink").hidden = false; }
-  if (e.done) signState(e.ok ? "ok" : "fail", e.ok ? e.email : e.err);
+  if (e.done) {
+    signState(e.ok ? "ok" : "fail", e.ok ? e.email : e.err);
+    if (e.ok && s.move && tabs.has(s.tab.id)) API().Switch(s.tab.id, s.id).then(updateChrome, (err) => toast(String(err)));
+  }
 }
 
 function initSignIn() {
@@ -1322,6 +1337,8 @@ async function syncMaxIcon() {
 
 async function boot() {
   ui = await API().Init();
+  // Init can come before Claude's model versions are read; this waits for them.
+  API().ProfilesReady().then((p) => { ui.profiles = p; }).catch(() => {});
   APP_VERSION = await API().AppVersion().catch(() => "");
   ui.base = ui.fontSize;
   ui.theme = ui.settings?.theme || ui.theme;
@@ -1386,7 +1403,8 @@ async function boot() {
   RT().EventsOn("browser:open", (id) => { const t = tabs.get(id); if (t?.native) browserButton(t, true); browserTheme(); });
   RT().EventsOn("browser:gone", (id) => { const t = tabs.get(id); if (t?.native) browserButton(t, false); });
   RT().EventsOn("mcpfix:step", (id, name, step) => { const t = tabs.get(id); if (t?.native) mcpFixStep(t, name, step); });
-  RT().EventsOn("mcpfix:open", (id, name, url) => { const t = tabs.get(id); if (t?.native) mcpFixOpen(t, name, url); });
+  RT().EventsOn("mcpfix:signin", (id, name) => { const t = tabs.get(id); if (t?.native) mcpFixUpdate(t, name, { signin: true }); });
+  RT().EventsOn("mcpfix:open", (id, name, url, hint) => { const t = tabs.get(id); if (t?.native) mcpFixOpen(t, name, url, hint); });
   RT().EventsOn("mcpfix:done", (id, name, fixed, summary) => { const t = tabs.get(id); if (t?.native) mcpFixDone(t, name, fixed, summary); });
   RT().EventsOn("review:error", (id, message) => { const t = tabs.get(id); if (t?.native) reviewState(t, "error", "", message); });
   RT().EventsOn("tab:notice", (id, text) => { toast(text); updateChrome(); });

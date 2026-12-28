@@ -74,6 +74,7 @@ async function openSettings() {
           ${seg("chatView", s.chatView, [["native", "Native"], ["terminal", "Terminal"]])}</div>
         <div class="row"><div><b>File access</b><span>Everywhere lets the AI work in any folder on your drives. Approval prompts still apply.</span></div>
           ${seg("access", s.access || "everywhere", [["everywhere", "Everywhere"], ["folder", "Working folder"]])}</div>
+        <div class="row"><div><b>Ask before moving a large chat</b><span>When an account runs out, the chat continues on your next one. Over 200K tokens that uses noticeably more of the next account's limit, because it reads the whole chat again. On: Cmdhive asks first.</span></div>${toggleCtl("askBigSwitch", !!s.askBigSwitch)}</div>
         <div class="row"><div><b>When every account runs out</b><span>Switch AI carries the conversation over to your next AI (Claude → ChatGPT → Gemini).</span></div>
           ${seg("crossAI", s.crossAI || "switch", [["switch", "Switch AI"], ["ask", "Ask me"], ["off", "Wait"]])}</div>
         <div class="row"><div><b>Permissions</b><span>What happens when the AI wants to change files or run commands.</span></div>

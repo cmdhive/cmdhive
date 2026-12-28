@@ -299,7 +299,7 @@ body:not(.desk) .sl-folder { margin-left: auto; padding-left: 16px; color: var(-
 .mcp-fix-step { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mcp-fix-open a { color: var(--accent); overflow-wrap: anywhere; }
 .mcp-fix-sum { color: var(--text); white-space: pre-wrap; line-height: 1.45; }
-.mcp-fix-back { justify-self: start; }
+.mcp-fix-back, .mcp-fix-cancel { justify-self: start; }
 .mcp-empty { padding: 14px 12px; color: var(--muted); font-size: 12px; }
 .mcp-note { padding: 8px 14px 10px; border-top: 1px solid var(--flyout-line); color: var(--muted); font-size: 11px; }
 body:not(.desk) #modelpop { border-radius: 4px; } body:not(.desk) .mp-pill { border-radius: 3px; font-family: var(--mono); }

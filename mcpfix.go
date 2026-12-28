@@ -1,8 +1,8 @@
 package main
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -30,6 +30,7 @@ func (a *App) FixMcp(id int, name, status, errText, where string) error {
 	}
 	t.mu.Lock()
 	p, acctID, cwd, closed := t.agent, t.acct, t.cwd, t.closed
+	proc, st, reading, gen := t.chat, t.chatState, t.reading, t.gen.Load()
 	t.mu.Unlock()
 	acct, ok := a.store.Account(acctID)
 	if closed || p == nil || !ok {
@@ -40,18 +41,110 @@ func (a *App) FixMcp(id int, name, status, errText, where string) error {
 	}
 	// A claude.ai connector lives in the claude.ai account: there is nothing
 	// on this PC to repair, only a sign-in on the website.
-	if strings.HasPrefix(name, "claude.ai ") {
-		t.fixing.Store(false)
-		who := ""
-		if email := p.Email(accountHome(p, acct)); email != "" {
-			who = " as " + email
+	connector := strings.HasPrefix(name, "claude.ai ")
+	if sg, ok := chatOf(p).(mcpSigner); ok && (connector || status == "needs-auth") && proc != nil && st != nil && !reading {
+		email := ""
+		if connector {
+			email = p.Email(accountHome(p, acct))
 		}
-		a.emit("mcpfix:open", id, name, connectorsURL)
-		a.emit("mcpfix:done", id, name, false, fmt.Sprintf("%s is a claude.ai connector: connect it on claude.ai%s, then open this list again.", strings.TrimPrefix(name, "claude.ai "), who))
+		ctx, cancel := context.WithTimeout(context.Background(), mcpSignInWait)
+		t.mu.Lock()
+		t.signCancel = cancel
+		t.mu.Unlock()
+		go func() {
+			defer t.fixing.Store(false)
+			defer cancel()
+			a.signInMcp(ctx, t, sg, st, gen, name, email)
+		}()
 		return nil
+	}
+	if connector {
+		t.fixing.Store(false)
+		return errors.New("the chat is not ready yet: try again in a moment")
 	}
 	go a.fixMcp(t, p, acct, cwd, name, mcpFixPrompt(p, cwd, name, status, errText, where))
 	return nil
+}
+
+// How long a sign-in may take, and how often to look whether it is done.
+var (
+	mcpSignInWait = 10 * time.Minute
+	mcpSignInPoll = 3 * time.Second
+)
+
+// signInMcp signs in to an MCP server: it opens the server's own sign-in page
+// and waits until the running chat is connected. email is the claude.ai
+// account a connector belongs to ("" = not a connector).
+func (a *App) signInMcp(ctx context.Context, t *Tab, sg mcpSigner, st *ChatState, gen int64, name, email string) {
+	short := strings.TrimPrefix(name, "claude.ai ")
+	connector := short != name
+	done := func(ok bool, summary string) { a.emit("mcpfix:done", t.id, name, ok, summary) }
+	a.emit("mcpfix:signin", t.id, name)
+	a.emit("mcpfix:step", t.id, name, "Checking the connection…")
+	// Claude remembers "needs sign-in" for a while: the user may have signed
+	// in since, on the website or in another chat.
+	if sg.McpReconnect(ctx, st, name) == nil {
+		done(true, short+" was already signed in. It works in this chat now.")
+		return
+	}
+	url, err := sg.McpSignIn(ctx, st, name)
+	if err == nil && !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+		err = errors.New("no sign-in page")
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			done(false, "Sign-in cancelled.")
+			return
+		}
+		if !connector {
+			done(false, "The sign-in could not start: "+err.Error())
+			return
+		}
+		url = connectorsURL // connect it there by hand; the wait below still notices
+	}
+	hint := ""
+	if email != "" {
+		hint = "Your browser must be signed in to claude.ai as " + email + "."
+	}
+	a.emit("mcpfix:open", t.id, name, url, hint)
+	a.emit("mcpfix:step", t.id, name, "Waiting for you to sign in…")
+	tick := time.NewTicker(mcpSignInPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				done(false, "No sign-in came through. Try again when you are ready.")
+			} else {
+				done(false, "Sign-in cancelled.")
+			}
+			return
+		case <-tick.C:
+		}
+		if t.gen.Load() != gen {
+			done(false, "The chat restarted meanwhile. If you finished signing in, open this list again.")
+			return
+		}
+		// A connector signs in on the website, so only a new connection shows
+		// it. For any other server Claude itself waits for the browser and
+		// connects: just look, or that wait would be cut off.
+		if connector && sg.McpReconnect(ctx, st, name) == nil || !connector && sg.McpConnected(ctx, st, name) {
+			done(true, "You are signed in to "+short+". It works in this chat now.")
+			return
+		}
+	}
+}
+
+// CancelMcpSignIn stops waiting for an MCP sign-in.
+func (a *App) CancelMcpSignIn(id int) {
+	if t := a.tab(id); t != nil {
+		t.mu.Lock()
+		cancel := t.signCancel
+		t.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}
 }
 
 func (a *App) fixMcp(t *Tab, p Provider, acct Account, cwd, name, prompt string) {
