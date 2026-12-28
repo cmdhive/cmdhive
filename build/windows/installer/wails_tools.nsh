@@ -14,7 +14,7 @@
     !define INFO_PRODUCTNAME "Cmdhive"
 !endif
 !ifndef INFO_PRODUCTVERSION
-    !define INFO_PRODUCTVERSION "1.11.4"
+    !define INFO_PRODUCTVERSION "1.11.5"
 !endif
 !ifndef INFO_COPYRIGHT
     !define INFO_COPYRIGHT "© 2026 Cmdhive"
